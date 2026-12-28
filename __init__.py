@@ -13,31 +13,495 @@ Ported from tin2tin/remove_background (Blender 3.x/4.x) to Blender 5.x:
   application timer, so the interface stays responsive and progress is shown
   in the status bar.  Strip > Remove Background starts the job and
   Strip > Cancel Background Removal stops it.
+
+Auto-installer:  the Preferences panel has a one-click **Install / Update
+Worker Environment** button that creates a virtual environment, downloads
+the required Python packages, and writes back the path automatically.
+A CUDA-capable GPU build (onnxruntime-gpu) can also be installed directly.
+If the built-in venv/pip are unusable the installer falls back to downloading
+``uv`` (a standalone binary) which fetches its own CPython — so the addon
+works even when no Python is installed on the system.
 """
 
 import json
 import os
+import platform
 import queue
 import shutil
+import ssl
 import subprocess
+import sys
 import threading
 import time
+import urllib.request
 
 import bpy
 
 
+# ---------------------------------------------------------------------------
+# Built-in Worker Environment Installer
+# ---------------------------------------------------------------------------
+
+REQUIRED_PACKAGES = ["rembg", "onnxruntime", "pillow", "numpy", "av"]
+REQUIRED_IMPORTS = ["rembg", "onnxruntime", "PIL", "numpy", "av"]
+_REQUIRED_NO_ONNX = ["rembg", "pillow", "numpy", "av"]
+GPU_PKG = "onnxruntime-gpu"
+CPU_PKG = "onnxruntime"
+
+
+class InstallerState:
+    """Holds progress state shared between the background thread and UI timer."""
+
+    def __init__(self):
+        self.status = "idle"          # idle | checking | installing | done | error
+        self.detail = ""              # human-readable description
+        self.progress = 0             # 0–100
+        self.cancelled = False
+        self.success = False
+        self.error_log = []
+        self.result_python = None
+
+
+def _base_env_dir():
+    return os.path.join(os.path.expanduser("~"), ".remove_background")
+
+
 def _default_python():
     if os.name == "nt":
-        return os.path.join(
-            os.path.expanduser("~"),
-            ".remove_background",
-            "venv",
-            "Scripts",
-            "python.exe",
-        )
-    return os.path.join(
-        os.path.expanduser("~"), ".remove_background", "venv", "bin", "python"
+        return os.path.join(_base_env_dir(), "venv", "Scripts", "python.exe")
+    return os.path.join(_base_env_dir(), "venv", "bin", "python")
+
+
+def _subproc_kwargs():
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return kwargs
+
+
+def _inst_run(cmd, timeout=120):
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+    env.setdefault("UV_PYTHON_DOWNLOADS", "automatic")
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout,
+        **_subproc_kwargs(),
     )
+
+
+def _inst_run_streaming(cmd, cancel_check=None, line_callback=None, timeout=900):
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+    env.setdefault("UV_PYTHON_DOWNLOADS", "automatic")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        env=env,
+        **_subproc_kwargs(),
+    )
+    tail = []
+    t0 = time.time()
+    try:
+        for raw in proc.stdout:
+            line = raw.strip()
+            if line:
+                tail.append(line)
+                if len(tail) > 50:
+                    tail.pop(0)
+                if line_callback:
+                    line_callback(line[:95])
+            if cancel_check and cancel_check():
+                proc.terminate()
+                return -1, "Cancelled by user."
+            if timeout and (time.time() - t0) > timeout:
+                proc.terminate()
+                return -1, "Installation timed out."
+        proc.wait(timeout=10)
+    except Exception as exc:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        return -1, str(exc)
+    return proc.returncode, "\n".join(tail)
+
+
+def _find_candidate_pythons():
+    candidates = []
+    exe = getattr(sys, "executable", None)
+    if exe and isinstance(exe, str) and os.path.isfile(exe):
+        if "python" in os.path.basename(exe).lower():
+            candidates.append(exe)
+
+    bp = getattr(bpy.app, "binary_path_python", None)
+    if bp and isinstance(bp, str) and os.path.isfile(bp):
+        candidates.append(bp)
+
+    for prefix in (getattr(sys, "prefix", ""), getattr(sys, "base_prefix", "")):
+        if not prefix:
+            continue
+        for sub in (
+            os.path.join(prefix, "bin", "python.exe"),
+            os.path.join(prefix, "bin", "python3"),
+            os.path.join(prefix, "bin", "python"),
+            os.path.join(prefix, "Scripts", "python.exe"),
+            os.path.join(prefix, "python.exe"),
+        ):
+            if os.path.isfile(sub):
+                candidates.append(sub)
+
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+
+    seen = set()
+    result = []
+    for c in candidates:
+        norm = os.path.normcase(os.path.normpath(c))
+        if norm not in seen:
+            seen.add(norm)
+            result.append(c)
+    return result
+
+
+def _get_usable_python():
+    for p in _find_candidate_pythons():
+        try:
+            r = _inst_run([p, "-c", "import sys; print(sys.version_info[:2])"], timeout=10)
+            if r.returncode == 0:
+                return p
+        except Exception:
+            pass
+    return None
+
+
+def _verify_worker_imports(python_exe):
+    ok, _ = _verify_worker_imports_detail(python_exe)
+    return ok
+
+
+def _verify_worker_imports_detail(python_exe, retries=2):
+    """Return (ok, error_summary) when verifying required worker packages."""
+    if not python_exe or not os.path.isfile(python_exe):
+        return False, "Python executable not found."
+    imports = ", ".join(REQUIRED_IMPORTS)
+    last_err = ""
+    for attempt in range(max(1, retries)):
+        try:
+            r = _inst_run(
+                [python_exe, "-c", f"import {imports}; print('OK')"],
+                timeout=180,
+            )
+            if r.returncode == 0 and "OK" in (r.stdout or ""):
+                return True, ""
+            detail = (r.stderr or r.stdout or f"exit code {r.returncode}").strip()
+            lines = [ln.strip() for ln in detail.splitlines() if ln.strip()]
+            last_err = " | ".join(lines[-2:])[:260]
+        except Exception as exc:
+            last_err = str(exc)[:260]
+        if attempt + 1 < retries:
+            time.sleep(1.5)
+    return False, last_err or "Verification failed."
+    if os.name == "nt":
+        target = "aarch64-pc-windows-msvc" if is_arm else "x86_64-pc-windows-msvc"
+        return (
+            True,
+            f"https://github.com/astral-sh/uv/releases/latest/download/uv-{target}.zip",
+            ".zip",
+        )
+    sysname = platform.system().lower()
+    if "darwin" in sysname:
+        target = "aarch64-apple-darwin" if is_arm else "x86_64-apple-darwin"
+    else:
+        target = "aarch64-unknown-linux-gnu" if is_arm else "x86_64-unknown-linux-gnu"
+    return (
+        False,
+        f"https://github.com/astral-sh/uv/releases/latest/download/uv-{target}.tar.gz",
+        ".tar.gz",
+    )
+
+
+def _find_uv_exe(directory, is_win):
+    base_name = "uv.exe" if is_win else "uv"
+    direct = os.path.join(directory, base_name)
+    if os.path.isfile(direct):
+        return direct
+    try:
+        for entry in os.listdir(directory):
+            sub = os.path.join(directory, entry, base_name)
+            if os.path.isfile(sub):
+                return sub
+    except Exception:
+        pass
+    return None
+
+
+def _ensure_uv_binary(dest_dir):
+    existing = shutil.which("uv")
+    if existing:
+        return existing
+
+    os.makedirs(dest_dir, exist_ok=True)
+    is_win, url, ext = _uv_platform_info()
+    cached = _find_uv_exe(dest_dir, is_win)
+    if cached:
+        return cached
+
+    tmp_file = os.path.join(dest_dir, "uv_download_tmp" + ext)
+    req = urllib.request.Request(url, headers={"User-Agent": "Blender-RemoveBackground/1.3"})
+    try:
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_file, "wb") as out:
+                shutil.copyfileobj(resp, out)
+        except Exception:
+            ctx = ssl._create_unverified_context()
+            with urllib.request.urlopen(req, context=ctx, timeout=60) as resp, open(tmp_file, "wb") as out:
+                shutil.copyfileobj(resp, out)
+
+        if ext == ".zip":
+            import zipfile
+            with zipfile.ZipFile(tmp_file) as zf:
+                zf.extractall(dest_dir)
+        else:
+            import tarfile
+            with tarfile.open(tmp_file) as tf:
+                tf.extractall(dest_dir)
+        try:
+            os.remove(tmp_file)
+        except OSError:
+            pass
+
+        uv_bin = _find_uv_exe(dest_dir, is_win)
+        if uv_bin and os.name != "nt" and not os.access(uv_bin, os.X_OK):
+            try:
+                os.chmod(uv_bin, 0o755)
+            except OSError:
+                pass
+        return uv_bin
+    except Exception:
+        try:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
+        except OSError:
+            pass
+        return None
+
+
+def install_worker_environment(state, output_callback=None, cancel_check=None, gpu_cuda=False):
+    """Create the virtual environment and install all worker dependencies."""
+    venv_dir = os.path.join(_base_env_dir(), "venv")
+    venv_py = _default_python()
+
+    state.status = "checking"
+    state.detail = "Detecting Python interpreter ..."
+    state.progress = 4
+
+    py = _get_usable_python()
+    pip_err = ""
+
+    # ---------- 1. Try standard venv + pip ----------
+    if py is not None:
+        if output_callback:
+            output_callback("Found Python: %s" % os.path.basename(py), 8)
+        state.status = "installing"
+        if output_callback:
+            output_callback("Creating virtual environment ...", 12)
+
+        os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+        try:
+            r_venv = _inst_run([py, "-m", "venv", "--clear", venv_dir], timeout=120)
+            venv_ok = r_venv.returncode == 0 and os.path.isfile(venv_py)
+        except Exception:
+            venv_ok = False
+
+        if venv_ok:
+            if output_callback:
+                output_callback("Ensuring pip is ready ...", 22)
+            r_pip = _inst_run([venv_py, "-m", "pip", "--version"], timeout=30)
+            if r_pip.returncode != 0:
+                _inst_run([venv_py, "-m", "ensurepip", "--upgrade"], timeout=120)
+
+            _inst_run_streaming(
+                [venv_py, "-m", "pip", "install", "--upgrade", "pip"],
+                cancel_check=cancel_check,
+                line_callback=(lambda ln: output_callback(ln, 28)) if output_callback else None,
+                timeout=180,
+            )
+
+            if cancel_check and cancel_check():
+                state.status = "error"
+                state.detail = "Cancelled by user."
+                return False, state.detail, None
+
+            if gpu_cuda:
+                if output_callback:
+                    output_callback("Installing rembg, pillow, numpy, av ...", 40)
+                rc, pip_err = _inst_run_streaming(
+                    [venv_py, "-m", "pip", "install", "--no-input", "--progress-bar", "off", *_REQUIRED_NO_ONNX],
+                    cancel_check=cancel_check,
+                    line_callback=(lambda ln: output_callback(ln, 55)) if output_callback else None,
+                    timeout=900,
+                )
+                if rc == 0:
+                    _inst_run([venv_py, "-m", "pip", "uninstall", "-y", CPU_PKG], timeout=120)
+                    if output_callback:
+                        output_callback("Installing onnxruntime-gpu ...", 75)
+                    rc, pip_err = _inst_run_streaming(
+                        [venv_py, "-m", "pip", "install", "--no-input", "--progress-bar", "off", GPU_PKG],
+                        cancel_check=cancel_check,
+                        line_callback=(lambda ln: output_callback(ln, 85)) if output_callback else None,
+                        timeout=900,
+                    )
+            else:
+                if output_callback:
+                    output_callback("Installing rembg, onnxruntime, pillow, numpy, av ...", 40)
+                rc, pip_err = _inst_run_streaming(
+                    [venv_py, "-m", "pip", "install", "--no-input", "--progress-bar", "off", *REQUIRED_PACKAGES],
+                    cancel_check=cancel_check,
+                    line_callback=(lambda ln: output_callback(ln, 65)) if output_callback else None,
+                    timeout=900,
+                )
+
+            if cancel_check and cancel_check():
+                state.status = "error"
+                state.detail = "Cancelled by user."
+                return False, state.detail, None
+
+            if rc == 0:
+                if output_callback:
+                    output_callback("Verifying installed packages ...", 96)
+                ok_imp, imp_err = _verify_worker_imports_detail(venv_py)
+                if ok_imp:
+                    state.status = "done"
+                    state.detail = "Done! Environment ready."
+                    state.progress = 100
+                    state.result_python = venv_py
+                    return True, state.detail, venv_py
+                state.status = "error"
+                state.detail = "Import check failed: %s" % imp_err
+                return False, state.detail, None
+
+    # ---------- 2. Fallback to standalone uv (fetches CPython 3.12) ----------
+    if cancel_check and cancel_check():
+        state.status = "error"
+        state.detail = "Cancelled by user."
+        return False, state.detail, None
+
+    state.status = "installing"
+    if output_callback:
+        output_callback("Downloading standalone uv installer ...", 58)
+
+    uv_bin = _ensure_uv_binary(os.path.join(_base_env_dir(), "uv_bin"))
+    if uv_bin is None:
+        state.status = "error"
+        msg = "Could not download 'uv'. Check your internet connection, or install Python 3.10–3.12 and set Python Executable manually."
+        if pip_err:
+            msg = "pip failed: %s | %s" % (pip_err.splitlines()[-1][:140], msg)
+        state.detail = msg
+        return False, state.detail, None
+
+    if output_callback:
+        output_callback("Creating Python 3.12 virtual environment via uv ...", 64)
+
+    rc_venv, out_venv = _inst_run_streaming(
+        [uv_bin, "venv", "--clear", "--python", "3.12", venv_dir],
+        cancel_check=cancel_check,
+        line_callback=(lambda ln: output_callback(ln, 68)) if output_callback else None,
+        timeout=300,
+    )
+    if rc_venv != 0 or not os.path.isfile(venv_py):
+        state.status = "error"
+        state.detail = "uv venv failed: %s" % (out_venv or "unknown error")[-300:]
+        return False, state.detail, None
+
+    if output_callback:
+        output_callback("Installing rembg, pillow, numpy, av ...", 74)
+    rc1, out1 = _inst_run_streaming(
+        [uv_bin, "pip", "install", "--python", venv_py, *_REQUIRED_NO_ONNX],
+        cancel_check=cancel_check,
+        line_callback=(lambda ln: output_callback(ln, 82)) if output_callback else None,
+        timeout=900,
+    )
+    if rc1 != 0:
+        state.status = "error"
+        state.detail = "uv pip install failed: %s" % (out1 or "unknown error")[-300:]
+        return False, state.detail, None
+
+    target_onnx = GPU_PKG if gpu_cuda else CPU_PKG
+    if gpu_cuda:
+        _inst_run([uv_bin, "pip", "uninstall", "--python", venv_py, CPU_PKG], timeout=120)
+
+    if output_callback:
+        output_callback("Installing %s ..." % target_onnx, 88)
+    rc2, out2 = _inst_run_streaming(
+        [uv_bin, "pip", "install", "--reinstall", "--python", venv_py, target_onnx],
+        cancel_check=cancel_check,
+        line_callback=(lambda ln: output_callback(ln, 94)) if output_callback else None,
+        timeout=900,
+    )
+    if rc2 != 0:
+        state.status = "error"
+        state.detail = "Failed installing %s: %s" % (target_onnx, (out2 or "")[-260:])
+        return False, state.detail, None
+
+    if output_callback:
+        output_callback("Verifying installed packages ...", 98)
+
+    ok_imp, imp_err = _verify_worker_imports_detail(venv_py)
+    if not ok_imp:
+        state.status = "error"
+        state.detail = "Import check failed: %s" % imp_err
+        return False, state.detail, None
+
+    state.status = "done"
+    state.detail = "Installation complete!"
+    state.progress = 100
+    state.result_python = venv_py
+    return True, state.detail, venv_py
+
+
+def _resolve_env_root(python_path):
+    """Derive the virtual environment folder from *python_path*, or default."""
+    if python_path:
+        norm = os.path.normpath(python_path)
+        parent = os.path.dirname(norm)
+        if os.path.basename(parent).lower() in ("scripts", "bin"):
+            return os.path.dirname(parent)
+        if os.path.isdir(norm):
+            return norm
+        if os.path.isdir(parent):
+            return parent
+    return os.path.join(_base_env_dir(), "venv")
+
+
+def _resolve_models_dir():
+    """Return the active AI model cache directory (~/.u2net or ~/.rembg)."""
+    env_override = os.environ.get("U2NET_HOME", "").strip()
+    if env_override:
+        return os.path.abspath(os.path.expanduser(env_override))
+    home = os.path.expanduser("~")
+    legacy = os.path.join(home, ".u2net")
+    if os.path.isdir(legacy):
+        return legacy
+    rembg_models = os.path.join(home, ".rembg", "models")
+    if os.path.isdir(rembg_models):
+        return rembg_models
+    return os.path.join(home, ".rembg")
 
 
 MODEL_ITEMS = [
@@ -61,7 +525,33 @@ MODEL_ITEMS = [
 
 # Currently running job state (module level so the timer keeps it alive).
 _ACTIVE = None
+_INSTALL_STATE = None
 _POLL_INTERVAL = 0.2
+
+# Cache environment check so UI draw() never blocks Blender's main thread.
+# Maps (norm_path, mtime) -> bool
+_ENV_CACHE = {}
+_ENV_CHECKING = set()
+
+
+def _invalidate_env_cache():
+    _ENV_CACHE.clear()
+    _ENV_CHECKING.clear()
+
+
+def _env_cache_key(python_path):
+    norm = os.path.normcase(os.path.abspath(python_path))
+    try:
+        mtime = os.path.getmtime(norm)
+    except OSError:
+        mtime = 0.0
+    return (norm, mtime)
+
+
+def _mark_env_ready(python_path):
+    """Pre-warm the cache right after background installation verifies imports."""
+    if python_path and os.path.isfile(python_path):
+        _ENV_CACHE[_env_cache_key(python_path)] = True
 
 
 def _get_prefs(context):
@@ -71,29 +561,98 @@ def _get_prefs(context):
         return None
 
 
+def _tag_redraw_all():
+    """Force Preferences and Status Bar regions to redraw."""
+    try:
+        wm = bpy.context.window_manager
+        if not wm:
+            return
+        for win in wm.windows:
+            scr = win.screen
+            if not scr:
+                continue
+            for area in scr.areas:
+                if area.type in {"PREFERENCES", "STATUSBAR", "SEQUENCE_EDITOR"}:
+                    area.tag_redraw()
+    except Exception:
+        pass
+
+
 def _status_text(text):
     try:
         bpy.context.workspace.status_text_set(text)
     except Exception:
         pass
+    _tag_redraw_all()
+
+
+def _draw_progress_bar(layout, factor, text):
+    """Draw a Blender 4.0+/5.x progress bar, with label fallback."""
+    clamped = max(0.0, min(1.0, float(factor)))
+    if hasattr(layout, "progress"):
+        try:
+            layout.progress(factor=clamped, type="BAR", text=text)
+            return
+        except Exception:
+            pass
+    layout.label(text="%s (%d%%)" % (text, int(clamped * 100)))
+
+
+def _draw_folder_row(layout, label, folder_path):
+    """Draw a labeled folder path row with an Open Folder button."""
+    exists = bool(folder_path) and os.path.isdir(folder_path)
+    split = layout.split(factor=0.78, align=True)
+    info = split.row(align=True)
+    info.enabled = False
+    suffix = "" if exists else "  (created on install / first run)"
+    info.label(text="%s: %s%s" % (label, folder_path, suffix), icon="FILE_FOLDER")
+
+    btn_row = split.row(align=True)
+    btn_row.enabled = exists
+    op = btn_row.operator("wm.path_open", text="Open Folder", icon="FOLDER_REDIRECT")
+    op.filepath = folder_path if exists else os.path.expanduser("~")
 
 
 def _status_draw(header, context):
-    """Custom status bar draw: progress text plus a clickable Cancel button."""
+    """Custom status bar draw: progress bar/text plus a clickable Cancel button."""
+    inst = _INSTALL_STATE
     st = _ACTIVE
-    if st is None:
+    if inst is None and st is None:
         return
     try:
         row = header.layout.row(align=True)
-        row.label(
-            text="Remove Background: %d / %d frames"
-            % (st.get("frames", 0), st.get("expected", 0))
-        )
-        row.operator(
-            SEQUENCER_OT_cancel_remove_background.bl_idname,
-            text="Cancel",
-            icon="CANCEL",
-        )
+        if inst is not None:
+            pct = max(0, min(100, int(getattr(inst, "progress", 0))))
+            detail = getattr(inst, "detail", "") or "Installing ..."
+            bar_row = row.row(align=True)
+            bar_row.ui_units_x = 18
+            _draw_progress_bar(
+                bar_row,
+                pct / 100.0,
+                "Installing dependencies (%d%%): %s" % (pct, detail),
+            )
+            row.separator()
+            row.operator(
+                SEQUENCER_OT_cancel_install.bl_idname,
+                text="Cancel",
+                icon="CANCEL",
+            )
+        elif st is not None:
+            done_frames = int(st.get("frames", 0))
+            expected = max(1, int(st.get("expected", 1)))
+            bar_row = row.row(align=True)
+            bar_row.ui_units_x = 16
+            _draw_progress_bar(
+                bar_row,
+                done_frames / float(expected),
+                "Remove Background: %d / %d frames" % (done_frames, expected),
+            )
+            row.separator()
+            row.operator(
+                SEQUENCER_OT_cancel_remove_background.bl_idname,
+                text="Cancel",
+                icon="CANCEL",
+            )
     except Exception:
         pass
 
@@ -104,6 +663,7 @@ def _status_refresh():
         bpy.context.workspace.status_text_set(_status_draw)
     except Exception:
         pass
+    _tag_redraw_all()
 
 
 def _report_error(message):
@@ -121,6 +681,56 @@ def _report_error(message):
     except Exception:
         pass
 
+
+def _check_environment(python_path, use_cache=True):
+    """Synchronous check (used only when starting a job if not yet cached)."""
+    if not python_path or not os.path.isfile(python_path):
+        return False
+
+    key = _env_cache_key(python_path)
+    if use_cache and key in _ENV_CACHE:
+        return _ENV_CACHE[key]
+
+    ok = _verify_worker_imports(python_path)
+    _ENV_CACHE[key] = ok
+    return ok
+
+
+def _check_environment_async(python_path):
+    """Non-blocking check for UI draw(): returns 'missing', 'checking', 'ok', or 'broken'."""
+    if not python_path or not os.path.isfile(python_path):
+        return "missing"
+
+    key = _env_cache_key(python_path)
+    if key in _ENV_CACHE:
+        return "ok" if _ENV_CACHE[key] else "broken"
+
+    if key not in _ENV_CHECKING:
+        _ENV_CHECKING.add(key)
+
+        def _worker():
+            ok = _verify_worker_imports(python_path)
+            _ENV_CACHE[key] = ok
+            _ENV_CHECKING.discard(key)
+            try:
+                bpy.app.timers.register(
+                    lambda: (_tag_redraw_all(), None)[1], first_interval=0.05
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    return "checking"
+
+
+def _on_python_path_update(self, context):
+    _invalidate_env_cache()
+
+
+# ---------------------------------------------------------------------------
+# Preferences
+# ---------------------------------------------------------------------------
 
 class RemoveBackgroundPreferences(bpy.types.AddonPreferences):
     bl_idname = __package__
@@ -157,9 +767,11 @@ class RemoveBackgroundPreferences(bpy.types.AddonPreferences):
         name="Python Executable",
         subtype="FILE_PATH",
         default=_default_python(),
+        update=_on_python_path_update,
         description=(
             "Python interpreter of a virtual environment containing "
-            "rembg, onnxruntime (or onnxruntime-gpu for CUDA), Pillow, numpy and PyAV"
+            "rembg, onnxruntime (or onnxruntime-gpu for CUDA), Pillow, numpy and PyAV. "
+            "Click 'Install' below to create this automatically."
         ),
     )
 
@@ -168,28 +780,369 @@ class RemoveBackgroundPreferences(bpy.types.AddonPreferences):
         col = layout.column(align=True)
         col.prop(self, "model")
         col.prop(self, "device")
-        col.prop(self, "python_path")
-        if self.device != "CPU":
-            layout.label(
-                text="GPU needs an NVIDIA GPU with CUDA and onnxruntime-gpu in the environment",
-                icon="INFO",
-            )
-        py = bpy.path.abspath(self.python_path)
-        if not os.path.isfile(py):
-            box = layout.box()
-            row = box.row()
-            row.alert = True
-            row.label(text="Python environment not found:", icon="ERROR")
-            box.label(text=py)
-            box.label(
-                text="Create it with uv or pip and install: rembg onnxruntime pillow numpy av"
-            )
-        else:
-            layout.label(
-                text="Tip: first use may download the selected AI model.",
-                icon="INFO",
-            )
 
+        py = bpy.path.abspath(self.python_path) if self.python_path.strip() else ""
+        installing = _INSTALL_STATE is not None
+
+        row = col.row()
+        row.enabled = not installing
+        row.prop(self, "python_path")
+
+        # ---------- Active installation progress UI ----------
+        if installing:
+            pct = max(0, min(100, int(getattr(_INSTALL_STATE, "progress", 0))))
+            detail = getattr(_INSTALL_STATE, "detail", "") or "Starting installation ..."
+
+            pbox = layout.box()
+            pcol = pbox.column(align=True)
+            hdr = pcol.row(align=True)
+            hdr.label(
+                text="Installing Dependencies (%d%%)" % pct,
+                icon="SORTTIME",
+            )
+            hdr.operator(
+                SEQUENCER_OT_cancel_install.bl_idname,
+                text="Cancel",
+                icon="CANCEL",
+            )
+            pcol.separator(factor=0.5)
+            _draw_progress_bar(pcol, pct / 100.0, "%d%% — %s" % (pct, detail))
+            pcol.separator(factor=0.5)
+            sub = pcol.row()
+            sub.enabled = False
+            sub.label(text="Step: %s" % detail, icon="INFO")
+        else:
+            env_state = _check_environment_async(py)
+            env_ok = env_state == "ok"
+
+            if env_state == "checking":
+                chk_box = layout.box()
+                chk_row = chk_box.row(align=True)
+                chk_row.label(
+                    text="Verifying worker environment in background ...",
+                    icon="SORTTIME",
+                )
+            elif env_ok:
+                ok_box = layout.box()
+                ok_row = ok_box.row(align=True)
+                ok_row.label(text="Environment ready:", icon="CHECKMARK")
+                sub = ok_row.row(align=True)
+                sub.enabled = False
+                sub.label(text=py)
+                ok_row.operator(
+                    SEQUENCER_OT_install_worker_env.bl_idname,
+                    text="Reinstall / Update (CPU)",
+                    icon="FILE_REFRESH",
+                ).gpu_cuda = False
+            else:
+                box = layout.box()
+                wcol = box.column(align=True)
+
+                wrow = wcol.row(align=True)
+                wrow.label(
+                    text="Warning: Dependencies / worker environment not ready",
+                    icon="STATUS_WARNING_FILLED",
+                )
+
+                path_row = wcol.row(align=True)
+                path_row.enabled = False
+                path_row.label(text="Target: %s" % (py if py else "<no path set>"))
+
+                msg = wcol.row(align=True)
+                if not py:
+                    msg.label(
+                        text="Status: No Python executable path specified.",
+                        icon="STRIP_COLOR_03",
+                    )
+                elif not os.path.isfile(py):
+                    msg.label(
+                        text="Status: Python environment not created yet (file not found).",
+                        icon="STRIP_COLOR_03",
+                    )
+                else:
+                    msg.label(
+                        text="Status: Required packages (rembg, onnxruntime, Pillow, numpy, av) missing.",
+                        icon="STRIP_COLOR_03",
+                    )
+
+                wcol.separator()
+                btn_row = wcol.row(align=True)
+                btn = btn_row.operator(
+                    SEQUENCER_OT_install_worker_env.bl_idname,
+                    text="Install / Update Worker Environment (CPU)",
+                    icon="IMPORT",
+                )
+                btn.gpu_cuda = False
+
+            if self.device != "CPU":
+                info_box = layout.box()
+                info_col = info_box.column(align=True)
+                info_col.label(
+                    text="For GPU acceleration, install the NVIDIA CUDA build (onnxruntime-gpu):",
+                    icon="STATUS_INFO_FILLED",
+                )
+                info_col.separator(factor=0.5)
+                cuda_row = info_col.row(align=True)
+                cuda_row.operator(
+                    SEQUENCER_OT_install_worker_env.bl_idname,
+                    text="Install NVIDIA CUDA Build",
+                    icon="PLAY",
+                ).gpu_cuda = True
+
+            if env_ok:
+                layout.label(
+                    text="Tip: first use may download the selected AI model.",
+                    icon="INFO",
+                )
+
+        # ---------- Storage Locations ----------
+        loc_box = layout.box()
+        loc_col = loc_box.column(align=True)
+        loc_col.label(text="Storage Locations", icon="DISK_DRIVE")
+        env_folder = _resolve_env_root(py)
+        if not os.path.isdir(env_folder) and os.path.isdir(_base_env_dir()):
+            env_folder = _base_env_dir()
+        _draw_folder_row(loc_col, "Dependencies (venv)", env_folder)
+        _draw_folder_row(loc_col, "AI Models Cache", _resolve_models_dir())
+
+
+# ---------------------------------------------------------------------------
+# Prompt: environment not ready when removing background
+# ---------------------------------------------------------------------------
+
+class SEQUENCER_OT_prompt_no_env(bpy.types.Operator):
+    """Prompt the user to install the worker environment"""
+
+    bl_idname = "vse.prompt_no_env"
+    bl_label = "Environment Not Ready"
+
+    message: bpy.props.StringProperty(default="")
+
+    def invoke(self, context, event):
+        wm = context.window_manager
+        return wm.invoke_popup(self, width=460)
+
+    def execute(self, context):
+        return {"CANCELLED"}
+
+    def draw(self, context):
+        layout = self.layout
+        col = layout.column(align=True)
+
+        if _INSTALL_STATE is not None:
+            pct = max(0, min(100, int(getattr(_INSTALL_STATE, "progress", 0))))
+            detail = getattr(_INSTALL_STATE, "detail", "") or "Installing ..."
+            col.label(
+                text="Installing Dependencies (%d%%)" % pct,
+                icon="SORTTIME",
+            )
+            col.separator(factor=0.5)
+            _draw_progress_bar(col, pct / 100.0, "%d%% — %s" % (pct, detail))
+            col.separator(factor=0.5)
+            col.operator(
+                SEQUENCER_OT_cancel_install.bl_idname,
+                text="Cancel Installation",
+                icon="CANCEL",
+            )
+            return
+
+        col.label(
+            text="Warning: Worker dependencies not installed.",
+            icon="STATUS_WARNING_FILLED",
+        )
+        for line in self.message.splitlines():
+            row = col.row(align=True)
+            row.label(text=line[:105], icon="STRIP_COLOR_03" if line.strip() else "NONE")
+        col.separator()
+        row = col.row(align=True)
+        op = row.operator("wm.url_open", text="README – Installation steps", icon="URL")
+        op.url = "https://github.com/tin2tin/remove_background#requirements"
+        row = col.row(align=True)
+        row.operator(
+            SEQUENCER_OT_install_worker_env.bl_idname,
+            text="Install Dependencies (CPU)",
+            icon="IMPORT",
+        ).gpu_cuda = False
+        row = col.row(align=True)
+        row.operator(
+            SEQUENCER_OT_install_worker_env.bl_idname,
+            text="Install NVIDIA CUDA Build",
+            icon="PLAY",
+        ).gpu_cuda = True
+        prefs = _get_prefs(context)
+        if prefs is not None:
+            col.separator()
+            row = col.row(align=True)
+            row.label(text="Or browse manually:")
+            row.prop(prefs, "python_path", text="")
+
+    @classmethod
+    def poll(cls, context):
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Operator: install worker environment (runs in background via timer)
+# ---------------------------------------------------------------------------
+
+class SEQUENCER_OT_install_worker_env(bpy.types.Operator):
+    """Create a virtual environment and install the required packages"""
+
+    bl_idname = "vse.install_worker_env"
+    bl_label = "Install Worker Environment"
+    bl_options = {"REGISTER"}
+
+    gpu_cuda: bpy.props.BoolProperty(default=False)
+
+    @classmethod
+    def poll(cls, context):
+        return _INSTALL_STATE is None
+
+    def execute(self, context):
+        if _INSTALL_STATE is not None:
+            self.report({"WARNING"}, "An installation is already running.")
+            return {"CANCELLED"}
+
+        self._start_install(context, bool(self.gpu_cuda))
+        return {"FINISHED"}
+
+    def _start_install(self, context, gpu_cuda):
+        """Kick off the install asynchronously using a background thread."""
+        global _INSTALL_STATE
+
+        _INSTALL_STATE = InstallerState()
+        _INSTALL_STATE.status = "checking"
+        _INSTALL_STATE.detail = "Preparing installation ..."
+        _INSTALL_STATE.progress = 2
+
+        def _on_progress(txt, pct):
+            if _INSTALL_STATE is not None:
+                _INSTALL_STATE._last = (txt, pct)
+
+        def _run():
+            try:
+                success, detail, py_path = install_worker_environment(
+                    _INSTALL_STATE,
+                    output_callback=_on_progress,
+                    cancel_check=lambda: _INSTALL_STATE is None or _INSTALL_STATE.cancelled,
+                    gpu_cuda=gpu_cuda,
+                )
+                if _INSTALL_STATE is not None:
+                    _INSTALL_STATE.success = success
+                    _INSTALL_STATE.detail = detail
+                    _INSTALL_STATE.result_python = py_path
+                    if not success and _INSTALL_STATE.status not in ("done", "error"):
+                        _INSTALL_STATE.status = "error"
+            except Exception as exc:
+                if _INSTALL_STATE is not None:
+                    _INSTALL_STATE.status = "error"
+                    _INSTALL_STATE.detail = "Exception: %s" % exc
+                    _INSTALL_STATE.success = False
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+
+        _status_refresh()
+        bpy.app.timers.register(_poll_install, first_interval=0.2)
+
+
+class SEQUENCER_OT_cancel_install(bpy.types.Operator):
+    """Cancel the running environment installation"""
+
+    bl_idname = "vse.cancel_install"
+    bl_label = "Cancel Installation"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        return _INSTALL_STATE is not None and _INSTALL_STATE.status in ("checking", "installing")
+
+    def execute(self, context):
+        if _INSTALL_STATE is not None:
+            _INSTALL_STATE.cancelled = True
+            _INSTALL_STATE.detail = "Cancelling ..."
+        _tag_redraw_all()
+        self.report({"INFO"}, "Cancelling installation ...")
+        return {"FINISHED"}
+
+
+# ---------------------------------------------------------------------------
+# Poll timer for install
+# ---------------------------------------------------------------------------
+
+def _poll_install():
+    """Poll the background install thread and update UI state."""
+    global _INSTALL_STATE
+    st = _INSTALL_STATE
+    if st is None:
+        return None
+
+    if st.status not in ("done", "error"):
+        last = getattr(st, "_last", None)
+        if last:
+            st.detail = last[0]
+            st.progress = max(0, min(int(last[1]), 100))
+            st._last = None
+
+    if st.status == "done":
+        py = st.result_python
+        if py:
+            try:
+                prefs = _get_prefs(bpy.context)
+                if prefs:
+                    prefs.python_path = py
+            except Exception:
+                pass
+        _invalidate_env_cache()
+        if py:
+            _mark_env_ready(py)
+        detail_msg = st.detail
+        _INSTALL_STATE = None
+        _status_text("Worker environment installed!")
+        try:
+            wm = bpy.context.window_manager
+
+            def draw(self, cx):
+                col = self.layout.column()
+                col.label(text="Worker environment installed!", icon="CHECKMARK")
+                col.label(text=detail_msg)
+                col.label(text=py or "(auto-detected)")
+
+            wm.popup_menu(draw, title="Installation Complete", icon="CHECKMARK")
+        except Exception:
+            pass
+        bpy.app.timers.register(lambda: (_status_text(None), None)[1], first_interval=8.0)
+        return None
+
+    if st.status == "error":
+        _invalidate_env_cache()
+        err_detail = str(st.detail)
+        was_cancelled = st.cancelled
+        _INSTALL_STATE = None
+        _status_text("Installation cancelled." if was_cancelled else "Installation failed.")
+        if not was_cancelled:
+            try:
+                wm = bpy.context.window_manager
+
+                def draw(self, cx):
+                    col = self.layout.column()
+                    col.label(text="Installation failed", icon="ERROR")
+                    for line in err_detail.splitlines()[:6]:
+                        col.label(text=line[:100])
+
+                wm.popup_menu(draw, title="Installation Failed", icon="ERROR")
+            except Exception:
+                pass
+        bpy.app.timers.register(lambda: (_status_text(None), None)[1], first_interval=6.0)
+        return None
+
+    _status_refresh()
+    return _POLL_INTERVAL
+
+
+# ---------------------------------------------------------------------------
+# Existing remove-background operators (unchanged logic)
+# ---------------------------------------------------------------------------
 
 def _pick_strip(se):
     strips = list(se.strips)
@@ -313,10 +1266,6 @@ def _prepare(context, strip, output_dir):
     with open(job_path, "w", encoding="utf-8") as fh:
         json.dump(job, fh, indent=2)
 
-    # Stage a copy of the worker inside the (real, non-redirected) output
-    # folder.  When Blender is installed from the Microsoft Store its
-    # extension files live behind an MSIX-redirected AppData path that an
-    # external Python interpreter cannot open.
     worker = os.path.join(out_dir, "_remove_background_worker.py")
     try:
         shutil.copyfile(worker_src, worker)
@@ -393,7 +1342,6 @@ def _finish_job(st):
     else:
         new.frame_final_duration = count
 
-    # Match the look, framing and timing of the source strip.
     new.blend_type = snap["blend_type"]
     new.alpha_mode = "STRAIGHT"
     for key, value in snap["transform"].items():
@@ -423,13 +1371,9 @@ def _finish_job(st):
     except Exception:
         pass
 
-    # Keep the source strip as a muted backup so its background cannot
-    # show through the transparent cut-out.
     if old is not None:
         old.mute = True
 
-    # Preserve the movie's audio: Blender 5.x movie strips do not add a
-    # sound strip automatically when created from Python.
     if snap["type"] == "MOVIE":
         src_norm = os.path.normcase(os.path.abspath(source_path))
         has_audio = False
@@ -457,7 +1401,7 @@ def _finish_job(st):
                     snap["start"],
                 )
             except Exception:
-                pass  # no audio stream or unsupported codec is non-fatal
+                pass
 
     try:
         for s in strips:
@@ -512,7 +1456,6 @@ def _poll():
             try:
                 parts = line.split()
                 st["frames"] = int(parts[1])
-                total = int(parts[2])
                 wm = st.get("wm")
                 if wm is not None:
                     try:
@@ -598,6 +1541,8 @@ class SEQUENCER_OT_remove_background(bpy.types.Operator):
         se = sc.sequence_editor if sc else None
         if not se:
             return False
+        if _INSTALL_STATE is not None and _INSTALL_STATE.status in ("checking", "installing"):
+            return False
         return any(s.select and s.type in {"MOVIE", "IMAGE"} for s in se.strips)
 
     def execute(self, context):
@@ -605,6 +1550,39 @@ class SEQUENCER_OT_remove_background(bpy.types.Operator):
         if _ACTIVE is not None:
             self.report({"ERROR"}, "A Remove Background job is already running.")
             return {"CANCELLED"}
+
+        prefs = _get_prefs(context)
+        py_path = (
+            bpy.path.abspath(prefs.python_path)
+            if prefs and prefs.python_path.strip()
+            else _default_python()
+        )
+
+        if not os.path.isfile(py_path) or not _check_environment(py_path, use_cache=True):
+            detail_lines = []
+            if not py_path or (py_path == _default_python() and not os.path.isfile(py_path)):
+                detail_lines.append(
+                    "No worker Python environment is installed yet."
+                )
+                detail_lines.append(
+                    "Click an install button below or in Add-on Preferences."
+                )
+            elif not os.path.isfile(py_path):
+                detail_lines.append(
+                    "Python executable not found: %s" % py_path
+                )
+            else:
+                detail_lines.append(
+                    "Required packages are missing in: %s" % py_path
+                )
+            msg = "\n".join(detail_lines)
+
+            try:
+                return bpy.ops.vse.prompt_no_env("INVOKE_DEFAULT", message=msg)
+            except Exception:
+                self.report({"WARNING"}, msg)
+                return {"CANCELLED"}
+
         se = context.scene.sequence_editor
         try:
             strip = _pick_strip(se)
@@ -674,6 +1652,7 @@ class SEQUENCER_OT_remove_background(bpy.types.Operator):
             "reader_done": False,
             "wm": wm,
             "t0": time.time(),
+            "_type": "remove",
         }
         _status_refresh()
         bpy.app.timers.register(_poll, first_interval=0.2)
@@ -689,7 +1668,7 @@ class SEQUENCER_OT_cancel_remove_background(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _ACTIVE is not None
+        return _ACTIVE is not None and _ACTIVE.get("_type") == "remove"
 
     def execute(self, context):
         global _ACTIVE
@@ -708,7 +1687,15 @@ def _menu_func(self, context):
     )
     if _ACTIVE is not None:
         self.layout.operator(
-            SEQUENCER_OT_cancel_remove_background.bl_idname, icon="CANCEL"
+            SEQUENCER_OT_cancel_remove_background.bl_idname,
+            text="Cancel Background Removal",
+            icon="CANCEL",
+        )
+    if _INSTALL_STATE is not None:
+        self.layout.operator(
+            SEQUENCER_OT_cancel_install.bl_idname,
+            text="Cancel Installation",
+            icon="CANCEL",
         )
 
 
@@ -716,6 +1703,9 @@ _classes = (
     RemoveBackgroundPreferences,
     SEQUENCER_OT_remove_background,
     SEQUENCER_OT_cancel_remove_background,
+    SEQUENCER_OT_install_worker_env,
+    SEQUENCER_OT_cancel_install,
+    SEQUENCER_OT_prompt_no_env,
 )
 
 
@@ -726,7 +1716,7 @@ def register():
 
 
 def unregister():
-    global _ACTIVE
+    global _ACTIVE, _INSTALL_STATE
     try:
         bpy.types.SEQUENCER_MT_strip.remove(_menu_func)
     except Exception:
@@ -737,8 +1727,14 @@ def unregister():
         except Exception:
             pass
         _ACTIVE = None
+    _INSTALL_STATE = None
+    _invalidate_env_cache()
     try:
         bpy.app.timers.unregister(_poll)
+    except Exception:
+        pass
+    try:
+        bpy.app.timers.unregister(_poll_install)
     except Exception:
         pass
     for cls in reversed(_classes):

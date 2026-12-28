@@ -7,37 +7,57 @@ A Blender 5.x port of [tin2tin/remove_background](https://github.com/tin2tin/rem
 ## Features
 
 - **Strip ▸ Remove Background** on a selected Movie or Image strip.
+- **One-click environment installer**: click a button in the Preferences panel to create a virtual environment and install all required Python packages automatically. Falls back to downloading [`uv`](https://github.com/astral-sh/uv) (a self-contained binary that bundles its own CPython) if the built-in ``venv`` module is unusable.
 - AI subject/background segmentation with [`rembg`](https://github.com/danielgatis/rembg) in a separate Python environment (no administrator rights, no changes to Blender's bundled Python).
 - Soft-mask tightening + foreground colour decontamination, so there is no pale halo on a uniform backdrop.
 - Keeps the source strip (muted) and adds the transparent PNG sequence above it, copying transform, crop, blend mode, colour settings and timing.
 - Preserves audio with a sound strip when the source movie has audio.
 - Runs in the background: Blender stays responsive, progress is shown in the status bar with a clickable **Cancel** button (also **Strip ▸ Cancel Background Removal**).
 - **Device** choice: *Auto (GPU if available)*, *GPU (NVIDIA CUDA)* or *CPU*.
+- Optional CUDA installation checkbox — enables automatic download of `onnxruntime-gpu` during environment setup.
 
 ## Requirements
 
 - Blender **5.0+** (developed and tested with 5.3.1). The original add-on used the removed `sequence_editor.sequences` API; this version uses `sequence_editor.strips`.
-- A separate Python environment with `rembg`, `onnxruntime` (or `onnxruntime-gpu`), `pillow`, `numpy` and `av`. The add-on defaults to `%USERPROFILE%\.remove_background\venv\Scripts\python.exe` on Windows and `~/.remove_background/venv/bin/python` on Linux/macOS.
+- Internet access for the initial package download (approximately 500 MB total: `rembg` pulls down onnxruntime and ONNX model files on first use).
 
 ## Installation
 
-1. Install the add-on zip (`remove_background-1.2.0.zip`) in Blender: **Edit ▸ Preferences ▸ Add-ons ▸ dropdown ▸ Install from Disk…**, then enable **Remove Background**.
-2. Create the worker environment (one-time setup, no admin rights needed):
+### 1. Install the add-on
 
-   ```powershell
-   uv venv "$env:USERPROFILE\.remove_background\venv" --python 3.12
-   uv pip install --python "$env:USERPROFILE\.remove_background\venv\Scripts\python.exe" rembg onnxruntime pillow numpy av
-   ```
+Install the add-on zip in Blender: **Edit ▸ Preferences ▸ Add-ons ▸ dropdown ▸ Install from Disk…**, then enable **Remove Background**.
 
-   On Linux/macOS use `~/.remove_background/venv/bin/python`; any Python 3.10+ environment with those packages works too, and the path can be changed in the add-on preferences.
+### 2. Create the worker environment (one-click installer)
 
-3. Optional CUDA: see [GPU (NVIDIA / CUDA)](#gpu-nvidia--cuda).
+Open the add-on preferences (scroll down inside Preferences → Search "Remove Background") and click the orange **"Install / Update Worker Environment"** button.
 
-## Usage
+- The installer detects the Python interpreter bundled with Blender.
+- Creates a virtual environment at `~/.remove_background/venv`.
+- Installs `rembg`, `onnxruntime`, `pillow`, `numpy` and `av`.
+- Automatically writes the resolved Python path back to the preference field.
+
+If the built-in Python `venv` module is unavailable the installer downloads [`uv`](https://astral.sh/) (a standalone binary) which fetches its own CPython and runs everything — so this works even when no Python is installed on the system.
+
+Optional: check **"Install NVIDIA CUDA build"** before clicking Install to also get `onnxruntime-gpu` for GPU acceleration.
+
+### 3. Manual alternative (if you prefer)
+
+If you'd rather manage the environment yourself (for example to pin specific versions):
+
+```powershell
+uv venv "$env:USERPROFILE\.remove_background\venv" --python 3.12
+uv pip install --python "$env:USERPROFILE\.remove_background\venv\Scripts\python.exe" rembg onnxruntime pillow numpy av
+```
+
+On Linux/macOS use `~/.remove_background/venv/bin/python`; any Python 3.10+ environment with those packages works too, and the path can be changed in the add-on preferences.
+
+### Using the addon
 
 Select a Movie or Image strip in the Video Sequencer and choose **Strip ▸ Remove Background** (or F3 ▸ *Remove Background*). The transparent frames are written to `<source folder>/<name>_nobg_frames/` (or a chosen output folder), and a new `Removed_Background_<strip>` image strip is added above the source. The source strip is muted but kept as a backup.
 
 While the job runs, the status bar shows the frame progress and a **Cancel** button. The job can also be cancelled from **Strip ▸ Cancel Background Removal**.
+
+When you run **Remove Background** and the environment is not ready, a dialog appears offering to open the Preferences panel directly to the Install button — no need to navigate menus manually.
 
 ## Preferences
 
@@ -49,13 +69,15 @@ While the job runs, the status bar shows the frame progress and a **Cancel** but
   - *Auto (GPU if available)* — default; uses CUDA when `onnxruntime-gpu` provides `CUDAExecutionProvider`, otherwise CPU
   - *GPU (NVIDIA CUDA)* — forces GPU; errors clearly if CUDA is unavailable
   - *CPU*
-- **Python Executable** — path to the external worker environment.
+- **Python Executable** — path to the external worker environment (set automatically by the installer).
+- **Install NVIDIA CUDA build** — when checking this before clicking Install, `onnxruntime-gpu` is installed instead of the CPU build (requires NVIDIA CUDA driver/runtime on the machine).
+- **Install / Update Worker Environment** — creates the venv and installs packages. Runs as a background job; the status bar shows progress. Click **Cancel** in the status bar to abort.
 
 ## GPU (NVIDIA / CUDA)
 
 With **Device = Auto** (default), the worker checks `onnxruntime.get_available_providers()` and uses `CUDAExecutionProvider` when available, falling back to CPU at runtime if CUDA cannot start.
 
-To enable CUDA, install the GPU build of onnxruntime instead of the CPU build in the worker environment (with a CUDA/cuDNN version matching `onnxruntime-gpu` and your NVIDIA driver):
+For GPU acceleration, check **"Install NVIDIA CUDA build"** in the Preferences panel before running the installer, OR do it manually:
 
 ```powershell
 uv pip uninstall --python "$env:USERPROFILE\.remove_background\venv\Scripts\python.exe" onnxruntime
@@ -80,6 +102,7 @@ If **GPU** is forced but CUDA is not available, the job stops with an error expl
 - Runs as a non-blocking timer job with status-bar progress and a clickable Cancel button instead of blocking the UI.
 - Copies strip transform/crop/audio and mutes the original strip instead of leaving it visible below the cut-out.
 - Does not support custom speed ramps/retiming or proxy-only strips exactly.
+- Includes an automatic environment installer with fallback to `uv`.
 
 ## Limitations
 

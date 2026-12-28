@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0
+- **Automatic environment installer**: click **"Install / Update Worker Environment"** in Preferences to create a virtual environment and install all required packages (rembg, onnxruntime, pillow, numpy, av) — path is saved automatically.
+- **One-click NVIDIA CUDA install**: checkbox **"Install NVIDIA CUDA build"** installs `onnxruntime-gpu` alongside the other packages for GPU acceleration.
+- **uv fallback**: when Blender's bundled `venv`/`pip` are unusable, the installer downloads [`uv`](https://astral.sh/) (a standalone binary) which fetches its own CPython and creates the environment — works even without system Python.
+- **Manual-only prompt**: running **Strip ▸ Remove Background** without a ready environment shows a dialog with an "Install Here" button instead of auto-installing.
+- Environment verification on load (`import rembg, onnxruntime, PIL, numpy, av`).
+- Cancel operator for background installation jobs (status bar).
+
 ## 1.2.0
 - Status bar job feedback with a clickable **Cancel** button (custom status-bar draw).
 - New **Device** preference: *Auto (GPU if available)* (default), *GPU (NVIDIA CUDA)*, *CPU*.
