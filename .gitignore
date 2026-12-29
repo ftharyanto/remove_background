@@ -6,3 +6,21 @@ __pycache__/
 Thumbs.db
 *.zip
 dist/
+
+# Local-only publishing notes and drafts (never commit these)
+PR_PLAN.md
+PR_BODY.md
+PR_ISSUE.md
+*.local.md
+
+# Logs, temp files, editor/IDE folders
+*.log
+*.tmp
+.pytest_cache/
+.vscode/
+.idea/
+
+# Add-on job artifacts written next to a test clip inside the repo
+*_nobg_frames/
+_remove_background_job.json
+_remove_background_worker.py

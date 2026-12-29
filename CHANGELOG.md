@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.0
+- **Size and location estimates**: the Preferences installer, the "Environment Not Ready" dialog and the Storage Locations box now show estimated download/installed sizes for the CPU and CUDA builds, the `uv` fallback and the selected AI model, plus where the worker environment and AI model cache are stored.
+- Fixed the missing `_uv_platform_info()` helper used by the `uv` fallback installer.
+
 ## 1.3.0
 - **Automatic environment installer**: click **"Install / Update Worker Environment"** in Preferences to create a virtual environment and install all required packages (rembg, onnxruntime, pillow, numpy, av) — path is saved automatically.
 - **One-click NVIDIA CUDA install**: checkbox **"Install NVIDIA CUDA build"** installs `onnxruntime-gpu` alongside the other packages for GPU acceleration.

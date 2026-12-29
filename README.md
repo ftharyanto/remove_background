@@ -7,19 +7,19 @@ A Blender 5.x port of [tin2tin/remove_background](https://github.com/tin2tin/rem
 ## Features
 
 - **Strip ▸ Remove Background** on a selected Movie or Image strip.
-- **One-click environment installer**: click a button in the Preferences panel to create a virtual environment and install all required Python packages automatically. Falls back to downloading [`uv`](https://github.com/astral-sh/uv) (a self-contained binary that bundles its own CPython) if the built-in ``venv`` module is unusable.
+- **One-click environment installer**: click a button in the Preferences panel to create a virtual environment and install all required Python packages automatically. Before you start, it shows the estimated download/installed size and where the packages and AI models will be stored. Falls back to downloading [`uv`](https://github.com/astral-sh/uv) (a self-contained binary that bundles its own CPython) if the built-in ``venv`` module is unusable.
 - AI subject/background segmentation with [`rembg`](https://github.com/danielgatis/rembg) in a separate Python environment (no administrator rights, no changes to Blender's bundled Python).
 - Soft-mask tightening + foreground colour decontamination, so there is no pale halo on a uniform backdrop.
 - Keeps the source strip (muted) and adds the transparent PNG sequence above it, copying transform, crop, blend mode, colour settings and timing.
 - Preserves audio with a sound strip when the source movie has audio.
 - Runs in the background: Blender stays responsive, progress is shown in the status bar with a clickable **Cancel** button (also **Strip ▸ Cancel Background Removal**).
 - **Device** choice: *Auto (GPU if available)*, *GPU (NVIDIA CUDA)* or *CPU*.
-- Optional CUDA installation checkbox — enables automatic download of `onnxruntime-gpu` during environment setup.
+- Separate **Install NVIDIA CUDA Build** button in Preferences — installs `onnxruntime-gpu` instead of the CPU build.
 
 ## Requirements
 
 - Blender **5.0+** (developed and tested with 5.3.1). The original add-on used the removed `sequence_editor.sequences` API; this version uses `sequence_editor.strips`.
-- Internet access for the initial package download (approximately 500 MB total: `rembg` pulls down onnxruntime and ONNX model files on first use).
+- Internet access for the initial package download: roughly **210 MB download / 430 MB installed** for the CPU build, or **~345 MB / ~850 MB** with the CUDA build, plus the AI model (about 170–215 MB) fetched on first use. See [Disk usage and download locations](#disk-usage-and-download-locations).
 
 ## Installation
 
@@ -32,13 +32,14 @@ Install the add-on zip in Blender: **Edit ▸ Preferences ▸ Add-ons ▸ dropdo
 Open the add-on preferences (scroll down inside Preferences → Search "Remove Background") and click the orange **"Install / Update Worker Environment"** button.
 
 - The installer detects the Python interpreter bundled with Blender.
-- Creates a virtual environment at `~/.remove_background/venv`.
-- Installs `rembg`, `onnxruntime`, `pillow`, `numpy` and `av`.
+- Creates a virtual environment at `~/.remove_background/venv` (on Windows `%USERPROFILE%\.remove_background\venv`).
+- Installs `rembg`, `onnxruntime`, `pillow`, `numpy` and `av` into that venv.
 - Automatically writes the resolved Python path back to the preference field.
+- Shows estimated download/installed sizes and the install/model locations before you click Install (also shown in the **Environment Not Ready** dialog and the **Storage Locations** box).
 
-If the built-in Python `venv` module is unavailable the installer downloads [`uv`](https://astral.sh/) (a standalone binary) which fetches its own CPython and runs everything — so this works even when no Python is installed on the system.
+If the built-in Python `venv` module is unavailable the installer downloads [`uv`](https://astral.sh/) (a standalone binary) which fetches its own CPython and runs everything — so this works even when no Python is installed on the system. That fallback adds about 50 MB download / 160 MB installed (`~/.remove_background/uv_bin` plus uv's managed Python).
 
-Optional: check **"Install NVIDIA CUDA build"** before clicking Install to also get `onnxruntime-gpu` for GPU acceleration.
+For GPU acceleration, use the separate **"Install NVIDIA CUDA Build"** button in the Preferences panel to install `onnxruntime-gpu` instead of the CPU build.
 
 ### 3. Manual alternative (if you prefer)
 
@@ -50,6 +51,23 @@ uv pip install --python "$env:USERPROFILE\.remove_background\venv\Scripts\python
 ```
 
 On Linux/macOS use `~/.remove_background/venv/bin/python`; any Python 3.10+ environment with those packages works too, and the path can be changed in the add-on preferences.
+
+### Disk usage and download locations
+
+Sizes are approximate (measured December 2026 on Windows x64 with Python 3.12; other platforms and package versions will differ). The Preferences panel and the **Environment Not Ready** dialog show the same estimates for the build and AI model you have selected.
+
+| Component | Download | Installed on disk | Location |
+| --- | --- | --- | --- |
+| Worker packages, CPU build | ~210 MB | ~430 MB | `~/.remove_background/venv` |
+| Worker packages, CUDA build (`onnxruntime-gpu`) | ~345 MB | ~850 MB | `~/.remove_background/venv` |
+| `uv` fallback (only if no usable Python is found) | +~50 MB | +~160 MB | `~/.remove_background/uv_bin` + uv-managed Python |
+| AI model `u2net_human_seg` (default) | ~168 MB | ~168 MB | `~/.rembg` (or `~/.u2net`), downloaded on first use |
+| AI model `u2net` | ~176 MB | ~176 MB | same |
+| AI model `birefnet-general-lite` | ~214 MB | ~214 MB | same |
+
+- On Windows the default install location is `%USERPROFILE%\.remove_background\venv`. The installer always targets that folder and writes the resolved Python path to the **Python Executable** field when it finishes; a custom interpreter/environment can still be set there manually.
+- Package downloads pass through pip's or `uv`'s temporary download cache and are then installed into the venv folder above.
+- AI models are downloaded on first use into `~/.u2net` if that folder already exists, otherwise into `~/.rembg`; set the `U2NET_HOME` environment variable to override the location.
 
 ### Using the addon
 
@@ -70,14 +88,15 @@ When you run **Remove Background** and the environment is not ready, a dialog ap
   - *GPU (NVIDIA CUDA)* — forces GPU; errors clearly if CUDA is unavailable
   - *CPU*
 - **Python Executable** — path to the external worker environment (set automatically by the installer).
-- **Install NVIDIA CUDA build** — when checking this before clicking Install, `onnxruntime-gpu` is installed instead of the CPU build (requires NVIDIA CUDA driver/runtime on the machine).
-- **Install / Update Worker Environment** — creates the venv and installs packages. Runs as a background job; the status bar shows progress. Click **Cancel** in the status bar to abort.
+- **Install / Update Worker Environment (CPU)** — creates the venv and installs packages. Runs as a background job; the status bar shows progress. Click **Cancel** in the status bar to abort.
+- **Install NVIDIA CUDA Build** — same as above but installs `onnxruntime-gpu` instead of the CPU build (requires an NVIDIA CUDA driver/runtime on the machine).
+- **Storage Locations** — shows the dependency venv folder, the AI model cache folder, and estimated sizes for each; both install areas show the estimated download/installed size before you start.
 
 ## GPU (NVIDIA / CUDA)
 
 With **Device = Auto** (default), the worker checks `onnxruntime.get_available_providers()` and uses `CUDAExecutionProvider` when available, falling back to CPU at runtime if CUDA cannot start.
 
-For GPU acceleration, check **"Install NVIDIA CUDA build"** in the Preferences panel before running the installer, OR do it manually:
+For GPU acceleration, click **"Install NVIDIA CUDA Build"** in the Preferences panel, OR do it manually:
 
 ```powershell
 uv pip uninstall --python "$env:USERPROFILE\.remove_background\venv\Scripts\python.exe" onnxruntime

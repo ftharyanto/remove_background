@@ -20,7 +20,9 @@ the required Python packages, and writes back the path automatically.
 A CUDA-capable GPU build (onnxruntime-gpu) can also be installed directly.
 If the built-in venv/pip are unusable the installer falls back to downloading
 ``uv`` (a standalone binary) which fetches its own CPython — so the addon
-works even when no Python is installed on the system.
+works even when no Python is installed on the system.  The Preferences panel
+and the "environment not ready" dialog show the estimated download/installed
+sizes and where the dependencies and AI models are stored.
 """
 
 import json
@@ -48,6 +50,27 @@ _REQUIRED_NO_ONNX = ["rembg", "pillow", "numpy", "av"]
 GPU_PKG = "onnxruntime-gpu"
 CPU_PKG = "onnxruntime"
 
+# Approximate footprint of the worker environment. Measured Dec 2026 on
+# Windows x64 with Python 3.12 (rembg 2.0.98, onnxruntime 1.32.0, pillow 13.0.0,
+# numpy 2.5.5, av 19.1.0, scipy 1.18.1, numba 0.68.1, llvmlite 0.50.0, ...).
+# Package downloads are compressed wheels; installed sizes are unpacked.
+# Other platforms and future package versions will differ somewhat.
+CPU_DOWNLOAD_MB = 210
+CPU_DISK_MB = 430
+CUDA_DOWNLOAD_MB = 345
+CUDA_DISK_MB = 850
+# uv fallback (only used when no usable Python interpreter is found):
+# uv binary (~30 MB) + its managed CPython 3.12 if needed.
+UV_FALLBACK_DOWNLOAD_MB = 50
+UV_FALLBACK_DISK_MB = 160
+# Approximate size of each AI model file, downloaded on first use.
+MODEL_SIZES_MB = {
+    "u2net_human_seg": 168,
+    "birefnet-general-lite": 214,
+    "u2net": 176,
+}
+DEFAULT_MODEL_KEY = "u2net_human_seg"
+
 
 class InstallerState:
     """Holds progress state shared between the background thread and UI timer."""
@@ -66,10 +89,15 @@ def _base_env_dir():
     return os.path.join(os.path.expanduser("~"), ".remove_background")
 
 
+def _default_env_dir():
+    """Default virtual environment folder created by the installer."""
+    return os.path.join(_base_env_dir(), "venv")
+
+
 def _default_python():
     if os.name == "nt":
-        return os.path.join(_base_env_dir(), "venv", "Scripts", "python.exe")
-    return os.path.join(_base_env_dir(), "venv", "bin", "python")
+        return os.path.join(_default_env_dir(), "Scripts", "python.exe")
+    return os.path.join(_default_env_dir(), "bin", "python")
 
 
 def _subproc_kwargs():
@@ -217,6 +245,11 @@ def _verify_worker_imports_detail(python_exe, retries=2):
         if attempt + 1 < retries:
             time.sleep(1.5)
     return False, last_err or "Verification failed."
+
+
+def _uv_platform_info():
+    """Return (is_windows, download_url, archive_extension) for standalone uv."""
+    is_arm = platform.machine().lower() in {"arm64", "aarch64"}
     if os.name == "nt":
         target = "aarch64-pc-windows-msvc" if is_arm else "x86_64-pc-windows-msvc"
         return (
@@ -263,7 +296,7 @@ def _ensure_uv_binary(dest_dir):
         return cached
 
     tmp_file = os.path.join(dest_dir, "uv_download_tmp" + ext)
-    req = urllib.request.Request(url, headers={"User-Agent": "Blender-RemoveBackground/1.3"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Blender-RemoveBackground/1.4"})
     try:
         try:
             with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_file, "wb") as out:
@@ -304,7 +337,7 @@ def _ensure_uv_binary(dest_dir):
 
 def install_worker_environment(state, output_callback=None, cancel_check=None, gpu_cuda=False):
     """Create the virtual environment and install all worker dependencies."""
-    venv_dir = os.path.join(_base_env_dir(), "venv")
+    venv_dir = _default_env_dir()
     venv_py = _default_python()
 
     state.status = "checking"
@@ -486,7 +519,7 @@ def _resolve_env_root(python_path):
             return norm
         if os.path.isdir(parent):
             return parent
-    return os.path.join(_base_env_dir(), "venv")
+    return _default_env_dir()
 
 
 def _resolve_models_dir():
@@ -611,6 +644,69 @@ def _draw_folder_row(layout, label, folder_path):
     btn_row.enabled = exists
     op = btn_row.operator("wm.path_open", text="Open Folder", icon="FOLDER_REDIRECT")
     op.filepath = folder_path if exists else os.path.expanduser("~")
+
+
+def _format_size_mb(mb):
+    """Format a megabyte figure as '~123 MB' or '~1.2 GB'."""
+    try:
+        value = float(mb)
+    except (TypeError, ValueError):
+        return "unknown size"
+    if value >= 1000.0:
+        return "~%.1f GB" % (value / 1024.0)
+    return "~%d MB" % int(round(value))
+
+
+def _selected_model_size_mb(model_key):
+    """Estimated size (MB) of the AI model that will be downloaded on first use."""
+    key = model_key or DEFAULT_MODEL_KEY
+    return MODEL_SIZES_MB.get(key, MODEL_SIZES_MB[DEFAULT_MODEL_KEY])
+
+
+def _install_size_summary_lines(model_key=None):
+    """Return the estimated download/disk usage lines shown before installing."""
+    key = model_key or DEFAULT_MODEL_KEY
+    return [
+        "CPU build (%s): %s download, %s installed"
+        % (
+            CPU_PKG,
+            _format_size_mb(CPU_DOWNLOAD_MB),
+            _format_size_mb(CPU_DISK_MB),
+        ),
+        "CUDA build (%s): %s download, %s installed"
+        % (
+            GPU_PKG,
+            _format_size_mb(CUDA_DOWNLOAD_MB),
+            _format_size_mb(CUDA_DISK_MB),
+        ),
+        "uv fallback (only if no usable Python): +%s download, +%s installed"
+        % (
+            _format_size_mb(UV_FALLBACK_DOWNLOAD_MB),
+            _format_size_mb(UV_FALLBACK_DISK_MB),
+        ),
+        "AI model '%s' (first use): %s"
+        % (key, _format_size_mb(_selected_model_size_mb(key))),
+    ]
+
+
+def _draw_install_estimates(layout, model_key=None, show_locations=True):
+    """Draw estimated dependency sizes and where they are installed."""
+    col = layout.column(align=True)
+    col.label(text="Estimated sizes (Windows x64, Python 3.12):", icon="INFO")
+    for line in _install_size_summary_lines(model_key):
+        row = col.row()
+        row.enabled = False
+        row.label(text="  " + line)
+    if show_locations:
+        col.separator(factor=0.5)
+        col.label(
+            text="Install location: %s" % _default_env_dir(),
+            icon="FILE_FOLDER",
+        )
+        col.label(
+            text="AI models location: %s" % _resolve_models_dir(),
+            icon="FILE_FOLDER",
+        )
 
 
 def _status_draw(header, context):
@@ -873,6 +969,8 @@ class RemoveBackgroundPreferences(bpy.types.AddonPreferences):
                     icon="IMPORT",
                 )
                 btn.gpu_cuda = False
+                wcol.separator()
+                _draw_install_estimates(wcol, self.model, show_locations=False)
 
             if self.device != "CPU":
                 info_box = layout.box()
@@ -903,7 +1001,25 @@ class RemoveBackgroundPreferences(bpy.types.AddonPreferences):
         if not os.path.isdir(env_folder) and os.path.isdir(_base_env_dir()):
             env_folder = _base_env_dir()
         _draw_folder_row(loc_col, "Dependencies (venv)", env_folder)
+        size_row = loc_col.row()
+        size_row.enabled = False
+        size_row.label(
+            text="  Estimated installed: %s (CPU) / %s (CUDA)"
+            % (_format_size_mb(CPU_DISK_MB), _format_size_mb(CUDA_DISK_MB)),
+        )
+        dl_row = loc_col.row()
+        dl_row.enabled = False
+        dl_row.label(
+            text="  Download: %s (CPU) / %s (CUDA)"
+            % (_format_size_mb(CPU_DOWNLOAD_MB), _format_size_mb(CUDA_DOWNLOAD_MB)),
+        )
         _draw_folder_row(loc_col, "AI Models Cache", _resolve_models_dir())
+        model_row = loc_col.row()
+        model_row.enabled = False
+        model_row.label(
+            text="  Selected model (%s): %s, downloaded on first use"
+            % (self.model, _format_size_mb(_selected_model_size_mb(self.model))),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -953,6 +1069,11 @@ class SEQUENCER_OT_prompt_no_env(bpy.types.Operator):
         for line in self.message.splitlines():
             row = col.row(align=True)
             row.label(text=line[:105], icon="STRIP_COLOR_03" if line.strip() else "NONE")
+        prefs = _get_prefs(context)
+        model_key = prefs.model if prefs is not None else DEFAULT_MODEL_KEY
+        col.separator(factor=0.5)
+        est_box = col.box()
+        _draw_install_estimates(est_box, model_key)
         col.separator()
         row = col.row(align=True)
         op = row.operator("wm.url_open", text="README – Installation steps", icon="URL")
@@ -969,7 +1090,6 @@ class SEQUENCER_OT_prompt_no_env(bpy.types.Operator):
             text="Install NVIDIA CUDA Build",
             icon="PLAY",
         ).gpu_cuda = True
-        prefs = _get_prefs(context)
         if prefs is not None:
             col.separator()
             row = col.row(align=True)
