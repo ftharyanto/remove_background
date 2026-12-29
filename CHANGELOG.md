@@ -2,6 +2,7 @@
 
 ## 1.4.0
 - **Size and location estimates**: the Preferences installer, the "Environment Not Ready" dialog and the Storage Locations box now show estimated download/installed sizes for the CPU and CUDA builds, the `uv` fallback and the selected AI model, plus where the worker environment and AI model cache are stored.
+- Long messages in the "Environment Not Ready" dialog and error popups now wrap onto multiple lines instead of being truncated with an ellipsis.
 - Fixed the missing `_uv_platform_info()` helper used by the `uv` fallback installer.
 
 ## 1.3.0

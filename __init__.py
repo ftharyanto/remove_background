@@ -33,6 +33,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import urllib.request
@@ -646,6 +647,28 @@ def _draw_folder_row(layout, label, folder_path):
     op.filepath = folder_path if exists else os.path.expanduser("~")
 
 
+def _wrap_text_lines(text, width=80):
+    """Wrap *text* into display lines, preserving blank lines and indentation.
+
+    Long words (for example file paths) are kept intact instead of being split.
+    """
+    lines = []
+    for raw in str(text).splitlines():
+        if not raw.strip():
+            lines.append("")
+            continue
+        indent = raw[: len(raw) - len(raw.lstrip())]
+        parts = textwrap.wrap(
+            raw.strip(),
+            width=max(20, width - len(indent)),
+            break_long_words=False,
+            break_on_hyphens=False,
+        )
+        for part in parts or [""]:
+            lines.append(indent + part)
+    return lines
+
+
 def _format_size_mb(mb):
     """Format a megabyte figure as '~123 MB' or '~1.2 GB'."""
     try:
@@ -770,8 +793,11 @@ def _report_error(message):
 
         def draw(self, context):
             col = self.layout.column(align=True)
-            for line in str(message).splitlines()[:8]:
-                col.label(text=line[:120])
+            lines = _wrap_text_lines(message, width=80)
+            if len(lines) > 10:
+                lines = lines[:9] + ["..."]
+            for line in lines:
+                col.label(text=line)
 
         wm.popup_menu(draw, title="Remove Background failed", icon="ERROR")
     except Exception:
@@ -1066,9 +1092,9 @@ class SEQUENCER_OT_prompt_no_env(bpy.types.Operator):
             text="Warning: Worker dependencies not installed.",
             icon="STATUS_WARNING_FILLED",
         )
-        for line in self.message.splitlines():
+        for line in _wrap_text_lines(self.message, width=80):
             row = col.row(align=True)
-            row.label(text=line[:105], icon="STRIP_COLOR_03" if line.strip() else "NONE")
+            row.label(text=line, icon="STRIP_COLOR_03" if line.strip() else "NONE")
         prefs = _get_prefs(context)
         model_key = prefs.model if prefs is not None else DEFAULT_MODEL_KEY
         col.separator(factor=0.5)
