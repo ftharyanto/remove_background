@@ -422,10 +422,10 @@ def install_worker_environment(state, output_callback=None, cancel_check=None, g
                     output_callback("Verifying installed packages ...", 96)
                 ok_imp, imp_err = _verify_worker_imports_detail(venv_py)
                 if ok_imp:
-                    state.status = "done"
-                    state.detail = "Done! Environment ready."
-                    state.progress = 100
                     state.result_python = venv_py
+                    state.progress = 100
+                    state.detail = "Done! Environment ready."
+                    state.status = "done"
                     return True, state.detail, venv_py
                 state.status = "error"
                 state.detail = "Import check failed: %s" % imp_err
@@ -503,10 +503,10 @@ def install_worker_environment(state, output_callback=None, cancel_check=None, g
         state.detail = "Import check failed: %s" % imp_err
         return False, state.detail, None
 
-    state.status = "done"
-    state.detail = "Installation complete!"
-    state.progress = 100
     state.result_python = venv_py
+    state.progress = 100
+    state.detail = "Installation complete!"
+    state.status = "done"
     return True, state.detail, venv_py
 
 
@@ -562,6 +562,12 @@ MODEL_ITEMS = [
 _ACTIVE = None
 _INSTALL_STATE = None
 _POLL_INTERVAL = 0.2
+_STATUS_GEN = 0
+
+
+def _is_installing():
+    """Return True only while a worker environment install is actively running."""
+    return _INSTALL_STATE is not None and _INSTALL_STATE.status in ("checking", "installing")
 
 # Cache environment check so UI draw() never blocks Blender's main thread.
 # Maps (norm_path, mtime) -> bool
@@ -614,11 +620,49 @@ def _tag_redraw_all():
 
 
 def _status_text(text):
-    try:
-        bpy.context.workspace.status_text_set(text)
-    except Exception:
-        pass
+    global _STATUS_GEN
+    _STATUS_GEN += 1
+    applied = False
+    if text is None:
+        try:
+            wm = bpy.context.window_manager
+            if wm:
+                for win in wm.windows:
+                    if win.workspace is not None:
+                        win.workspace.status_text_set(None)
+                        applied = True
+        except Exception:
+            pass
+    if not applied:
+        try:
+            ws = getattr(bpy.context, "workspace", None)
+            if ws is not None:
+                ws.status_text_set(text)
+                applied = True
+        except Exception:
+            pass
+    if not applied:
+        try:
+            wm = bpy.context.window_manager
+            if wm:
+                for win in wm.windows:
+                    if win.workspace is not None:
+                        win.workspace.status_text_set(text)
+        except Exception:
+            pass
     _tag_redraw_all()
+
+
+def _schedule_status_clear(delay):
+    """Clear the status bar after *delay* seconds unless newer activity started."""
+    gen = _STATUS_GEN
+
+    def _clear():
+        if _ACTIVE is None and not _is_installing() and _STATUS_GEN == gen:
+            _status_text(None)
+        return None
+
+    bpy.app.timers.register(_clear, first_interval=delay)
 
 
 def _draw_progress_bar(layout, factor, text):
@@ -738,11 +782,12 @@ def _status_draw(header, context):
     """Custom status bar draw: progress bar/text plus a clickable Cancel button."""
     inst = _INSTALL_STATE
     st = _ACTIVE
-    if inst is None and st is None:
+    installing = _is_installing()
+    if not installing and st is None:
         return
     try:
         row = header.layout.row(align=True)
-        if inst is not None:
+        if installing:
             pct = max(0, min(100, int(getattr(inst, "progress", 0))))
             detail = getattr(inst, "detail", "") or "Installing ..."
             bar_row = row.row(align=True)
@@ -780,11 +825,7 @@ def _status_draw(header, context):
 
 def _status_refresh():
     """Install/refresh the status bar draw function (also triggers redraw)."""
-    try:
-        bpy.context.workspace.status_text_set(_status_draw)
-    except Exception:
-        pass
-    _tag_redraw_all()
+    _status_text(_status_draw)
 
 
 def _report_error(message):
@@ -906,7 +947,7 @@ class RemoveBackgroundPreferences(bpy.types.AddonPreferences):
         col.prop(self, "device")
 
         py = bpy.path.abspath(self.python_path) if self.python_path.strip() else ""
-        installing = _INSTALL_STATE is not None
+        installing = _is_installing()
 
         row = col.row()
         row.enabled = not installing
@@ -1072,7 +1113,7 @@ class SEQUENCER_OT_prompt_no_env(bpy.types.Operator):
         layout = self.layout
         col = layout.column(align=True)
 
-        if _INSTALL_STATE is not None:
+        if _is_installing():
             pct = max(0, min(100, int(getattr(_INSTALL_STATE, "progress", 0))))
             detail = getattr(_INSTALL_STATE, "detail", "") or "Installing ..."
             col.label(text="Installing Dependencies", icon="SORTTIME")
@@ -1140,12 +1181,14 @@ class SEQUENCER_OT_install_worker_env(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _INSTALL_STATE is None
+        return not _is_installing()
 
     def execute(self, context):
-        if _INSTALL_STATE is not None:
+        if _is_installing():
             self.report({"WARNING"}, "An installation is already running.")
             return {"CANCELLED"}
+        if _INSTALL_STATE is not None:
+            _finalize_install(_INSTALL_STATE, show_popup=False)
 
         self._start_install(context, bool(self.gpu_cuda))
         return {"FINISHED"}
@@ -1154,40 +1197,41 @@ class SEQUENCER_OT_install_worker_env(bpy.types.Operator):
         """Kick off the install asynchronously using a background thread."""
         global _INSTALL_STATE
 
-        _INSTALL_STATE = InstallerState()
-        _INSTALL_STATE.status = "checking"
-        _INSTALL_STATE.detail = "Preparing installation ..."
-        _INSTALL_STATE.progress = 2
+        state = InstallerState()
+        state.status = "checking"
+        state.detail = "Preparing installation ..."
+        state.progress = 2
+        _INSTALL_STATE = state
 
         def _on_progress(txt, pct):
-            if _INSTALL_STATE is not None:
-                _INSTALL_STATE._last = (txt, pct)
+            if _INSTALL_STATE is state:
+                state._last = (txt, pct)
 
         def _run():
             try:
                 success, detail, py_path = install_worker_environment(
-                    _INSTALL_STATE,
+                    state,
                     output_callback=_on_progress,
-                    cancel_check=lambda: _INSTALL_STATE is None or _INSTALL_STATE.cancelled,
+                    cancel_check=lambda: _INSTALL_STATE is not state or state.cancelled,
                     gpu_cuda=gpu_cuda,
                 )
-                if _INSTALL_STATE is not None:
-                    _INSTALL_STATE.success = success
-                    _INSTALL_STATE.detail = detail
-                    _INSTALL_STATE.result_python = py_path
-                    if not success and _INSTALL_STATE.status not in ("done", "error"):
-                        _INSTALL_STATE.status = "error"
+                if _INSTALL_STATE is state:
+                    state.success = success
+                    state.detail = detail
+                    state.result_python = py_path
+                    if not success and state.status not in ("done", "error"):
+                        state.status = "error"
             except Exception as exc:
-                if _INSTALL_STATE is not None:
-                    _INSTALL_STATE.status = "error"
-                    _INSTALL_STATE.detail = "Exception: %s" % exc
-                    _INSTALL_STATE.success = False
+                if _INSTALL_STATE is state:
+                    state.detail = "Exception: %s" % exc
+                    state.success = False
+                    state.status = "error"
 
         t = threading.Thread(target=_run, daemon=True)
         t.start()
 
         _status_refresh()
-        bpy.app.timers.register(_poll_install, first_interval=0.2)
+        bpy.app.timers.register(_poll_install, first_interval=0.2, persistent=True)
 
 
 class SEQUENCER_OT_cancel_install(bpy.types.Operator):
@@ -1199,7 +1243,7 @@ class SEQUENCER_OT_cancel_install(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _INSTALL_STATE is not None and _INSTALL_STATE.status in ("checking", "installing")
+        return _is_installing()
 
     def execute(self, context):
         if _INSTALL_STATE is not None:
@@ -1214,20 +1258,9 @@ class SEQUENCER_OT_cancel_install(bpy.types.Operator):
 # Poll timer for install
 # ---------------------------------------------------------------------------
 
-def _poll_install():
-    """Poll the background install thread and update UI state."""
+def _finalize_install(st, show_popup=True):
+    """Apply finished installer state, clear _INSTALL_STATE, and optionally notify."""
     global _INSTALL_STATE
-    st = _INSTALL_STATE
-    if st is None:
-        return None
-
-    if st.status not in ("done", "error"):
-        last = getattr(st, "_last", None)
-        if last:
-            st.detail = last[0]
-            st.progress = max(0, min(int(last[1]), 100))
-            st._last = None
-
     if st.status == "done":
         py = st.result_python
         if py:
@@ -1241,45 +1274,66 @@ def _poll_install():
         if py:
             _mark_env_ready(py)
         detail_msg = st.detail
-        _INSTALL_STATE = None
-        _status_text("Worker environment installed!")
-        try:
-            wm = bpy.context.window_manager
+        if _INSTALL_STATE is st:
+            _INSTALL_STATE = None
+        if show_popup:
+            _status_text("Worker environment installed!")
+            try:
+                wm = bpy.context.window_manager
 
-            def draw(self, cx):
-                col = self.layout.column()
-                col.label(text="Worker environment installed!", icon="CHECKMARK")
-                col.label(text=detail_msg)
-                col.label(text=py or "(auto-detected)")
+                def draw(self, cx):
+                    col = self.layout.column()
+                    col.label(text="Worker environment installed!", icon="CHECKMARK")
+                    col.label(text=detail_msg)
+                    col.label(text=py or "(auto-detected)")
 
-            wm.popup_menu(draw, title="Installation Complete", icon="CHECKMARK")
-        except Exception:
-            pass
-        bpy.app.timers.register(lambda: (_status_text(None), None)[1], first_interval=8.0)
-        return None
+                wm.popup_menu(draw, title="Installation Complete", icon="CHECKMARK")
+            except Exception:
+                pass
+            _schedule_status_clear(8.0)
+        return
 
     if st.status == "error":
         _invalidate_env_cache()
         err_detail = str(st.detail)
         was_cancelled = st.cancelled
-        _INSTALL_STATE = None
-        _status_text("Installation cancelled." if was_cancelled else "Installation failed.")
-        if not was_cancelled:
-            try:
-                wm = bpy.context.window_manager
+        if _INSTALL_STATE is st:
+            _INSTALL_STATE = None
+        if show_popup:
+            _status_text("Installation cancelled." if was_cancelled else "Installation failed.")
+            if not was_cancelled:
+                try:
+                    wm = bpy.context.window_manager
 
-                def draw(self, cx):
-                    col = self.layout.column(align=True)
-                    lines = _wrap_text_lines(err_detail, width=80)
-                    if len(lines) > 10:
-                        lines = lines[:9] + ["..."]
-                    for line in lines:
-                        col.label(text=line)
+                    def draw(self, cx):
+                        col = self.layout.column(align=True)
+                        lines = _wrap_text_lines(err_detail, width=80)
+                        if len(lines) > 10:
+                            lines = lines[:9] + ["..."]
+                        for line in lines:
+                            col.label(text=line)
 
-                wm.popup_menu(draw, title="Installation Failed", icon="ERROR")
-            except Exception:
-                pass
-        bpy.app.timers.register(lambda: (_status_text(None), None)[1], first_interval=6.0)
+                    wm.popup_menu(draw, title="Installation Failed", icon="ERROR")
+                except Exception:
+                    pass
+            _schedule_status_clear(6.0)
+
+
+def _poll_install():
+    """Poll the background install thread and update UI state."""
+    st = _INSTALL_STATE
+    if st is None:
+        return None
+
+    if st.status not in ("done", "error"):
+        last = getattr(st, "_last", None)
+        if last:
+            st.detail = last[0]
+            st.progress = max(0, min(int(last[1]), 100))
+            st._last = None
+
+    if st.status in ("done", "error"):
+        _finalize_install(st, show_popup=True)
         return None
 
     _status_refresh()
@@ -1564,9 +1618,7 @@ def _finish_job(st):
     except Exception:
         pass
     _status_text("Remove Background: done (%d frames)" % count)
-    bpy.app.timers.register(
-        lambda: (_status_text(None), None)[1], first_interval=6.0
-    )
+    _schedule_status_clear(6.0)
 
 
 def _abort(st, message):
@@ -1687,7 +1739,7 @@ class SEQUENCER_OT_remove_background(bpy.types.Operator):
         se = sc.sequence_editor if sc else None
         if not se:
             return False
-        if _INSTALL_STATE is not None and _INSTALL_STATE.status in ("checking", "installing"):
+        if _is_installing():
             return False
         return any(s.select and s.type in {"MOVIE", "IMAGE"} for s in se.strips)
 
@@ -1696,6 +1748,8 @@ class SEQUENCER_OT_remove_background(bpy.types.Operator):
         if _ACTIVE is not None:
             self.report({"ERROR"}, "A Remove Background job is already running.")
             return {"CANCELLED"}
+        if _INSTALL_STATE is not None and not _is_installing():
+            _finalize_install(_INSTALL_STATE, show_popup=False)
 
         prefs = _get_prefs(context)
         py_path = (
@@ -1801,7 +1855,7 @@ class SEQUENCER_OT_remove_background(bpy.types.Operator):
             "_type": "remove",
         }
         _status_refresh()
-        bpy.app.timers.register(_poll, first_interval=0.2)
+        bpy.app.timers.register(_poll, first_interval=0.2, persistent=True)
         return {"FINISHED"}
 
 
@@ -1837,7 +1891,7 @@ def _menu_func(self, context):
             text="Cancel Background Removal",
             icon="CANCEL",
         )
-    if _INSTALL_STATE is not None:
+    if _is_installing():
         self.layout.operator(
             SEQUENCER_OT_cancel_install.bl_idname,
             text="Cancel Installation",
@@ -1875,6 +1929,7 @@ def unregister():
         _ACTIVE = None
     _INSTALL_STATE = None
     _invalidate_env_cache()
+    _status_text(None)
     try:
         bpy.app.timers.unregister(_poll)
     except Exception:
