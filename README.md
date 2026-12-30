@@ -134,7 +134,7 @@ If **GPU** is forced but CUDA is not available, the job stops with an error expl
 
 This project is a Blender 5.x rewrite of **Remove Background** by **tintwotin** ([tin2tin/remove_background](https://github.com/tin2tin/remove_background)). The original add-on, its operator name (`vse.remove_background`) and its menu placement are credited to the original author.
 
-At the time of writing (2026-12-28) the upstream repository contains only `README.md` and `__init__.py` and has **no license file**. This port is an independent Blender 5.x implementation of the same idea (no upstream code is copied verbatim); see [CREDITS.md](CREDITS.md) for details. If you are the original author and would like changes or would prefer this not be published here, please open an issue.
+At the time of writing (2026-12-28) the upstream repository contains only `README.md` and `__init__.py` and has **no license file**. This port is an independent Blender 5.x implementation of the same idea (no upstream code is copied verbatim), and the code was written using AI under the maintainer's direction and testing; see [CREDITS.md](CREDITS.md) for details. If you are the original author and would like changes or would prefer this not be published here, please open an issue.
 
 `rembg` and the segmentation models are separate projects by their respective authors; they are not bundled with this add-on.
 

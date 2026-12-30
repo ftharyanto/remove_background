@@ -18,7 +18,7 @@ timer-based job runner, mask refinement, GPU/CPU selection, status-bar UI).
 
 ## This repository
 
-- Blender 5.x port and rewrite: **Fajar Tri Haryanto**, 2026
+- Blender 5.x port and rewrite: directed and tested by **Fajar Tri Haryanto** (2026); code written using AI.
 - Python worker environment packages (installed separately by the user, not bundled):
   - [`rembg`](https://github.com/danielgatis/rembg) by Daniel Gatis and contributors (MIT)
   - [ONNX Runtime](https://onnxruntime.ai/) (MIT)
