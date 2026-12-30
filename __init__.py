@@ -45,9 +45,10 @@ import bpy
 # Built-in Worker Environment Installer
 # ---------------------------------------------------------------------------
 
-REQUIRED_PACKAGES = ["rembg", "onnxruntime", "pillow", "numpy", "av"]
+NUMPY_CONSTRAINT = "numpy<2.6"
+REQUIRED_PACKAGES = ["rembg", "onnxruntime", "pillow", NUMPY_CONSTRAINT, "av"]
 REQUIRED_IMPORTS = ["rembg", "onnxruntime", "PIL", "numpy", "av"]
-_REQUIRED_NO_ONNX = ["rembg", "pillow", "numpy", "av"]
+_REQUIRED_NO_ONNX = ["rembg", "pillow", NUMPY_CONSTRAINT, "av"]
 GPU_PKG = "onnxruntime-gpu"
 CPU_PKG = "onnxruntime"
 
@@ -396,7 +397,7 @@ def install_worker_environment(state, output_callback=None, cancel_check=None, g
                     if output_callback:
                         output_callback("Installing onnxruntime-gpu ...", 75)
                     rc, pip_err = _inst_run_streaming(
-                        [venv_py, "-m", "pip", "install", "--no-input", "--progress-bar", "off", GPU_PKG],
+                        [venv_py, "-m", "pip", "install", "--no-input", "--progress-bar", "off", GPU_PKG, NUMPY_CONSTRAINT],
                         cancel_check=cancel_check,
                         line_callback=(lambda ln: output_callback(ln, 85)) if output_callback else None,
                         timeout=900,
@@ -483,7 +484,7 @@ def install_worker_environment(state, output_callback=None, cancel_check=None, g
     if output_callback:
         output_callback("Installing %s ..." % target_onnx, 88)
     rc2, out2 = _inst_run_streaming(
-        [uv_bin, "pip", "install", "--reinstall", "--python", venv_py, target_onnx],
+        [uv_bin, "pip", "install", "--reinstall-package", target_onnx, "--python", venv_py, target_onnx, NUMPY_CONSTRAINT],
         cancel_check=cancel_check,
         line_callback=(lambda ln: output_callback(ln, 94)) if output_callback else None,
         timeout=900,
@@ -633,17 +634,18 @@ def _draw_progress_bar(layout, factor, text):
 
 
 def _draw_folder_row(layout, label, folder_path):
-    """Draw a labeled folder path row with an Open Folder button."""
+    """Draw a labeled folder path row with a compact Open button."""
     exists = bool(folder_path) and os.path.isdir(folder_path)
-    split = layout.split(factor=0.78, align=True)
-    info = split.row(align=True)
+    row = layout.row(align=True)
+    info = row.row(align=True)
     info.enabled = False
     suffix = "" if exists else "  (created on install / first run)"
     info.label(text="%s: %s%s" % (label, folder_path, suffix), icon="FILE_FOLDER")
 
-    btn_row = split.row(align=True)
+    btn_row = row.row(align=True)
     btn_row.enabled = exists
-    op = btn_row.operator("wm.path_open", text="Open Folder", icon="FOLDER_REDIRECT")
+    btn_row.ui_units_x = 4.2
+    op = btn_row.operator("wm.path_open", text="Open", icon="FOLDER_REDIRECT")
     op.filepath = folder_path if exists else os.path.expanduser("~")
 
 
@@ -911,28 +913,22 @@ class RemoveBackgroundPreferences(bpy.types.AddonPreferences):
         row.prop(self, "python_path")
 
         # ---------- Active installation progress UI ----------
+        show_storage_estimates = True
         if installing:
             pct = max(0, min(100, int(getattr(_INSTALL_STATE, "progress", 0))))
             detail = getattr(_INSTALL_STATE, "detail", "") or "Starting installation ..."
 
             pbox = layout.box()
             pcol = pbox.column(align=True)
-            hdr = pcol.row(align=True)
-            hdr.label(
-                text="Installing Dependencies (%d%%)" % pct,
-                icon="SORTTIME",
-            )
-            hdr.operator(
+            pcol.label(text="Installing Dependencies", icon="SORTTIME")
+            pcol.separator(factor=0.5)
+            bar_split = pcol.split(factor=0.84, align=True)
+            _draw_progress_bar(bar_split, pct / 100.0, "%d%% — %s" % (pct, detail))
+            bar_split.operator(
                 SEQUENCER_OT_cancel_install.bl_idname,
                 text="Cancel",
                 icon="CANCEL",
             )
-            pcol.separator(factor=0.5)
-            _draw_progress_bar(pcol, pct / 100.0, "%d%% — %s" % (pct, detail))
-            pcol.separator(factor=0.5)
-            sub = pcol.row()
-            sub.enabled = False
-            sub.label(text="Step: %s" % detail, icon="INFO")
         else:
             env_state = _check_environment_async(py)
             env_ok = env_state == "ok"
@@ -951,19 +947,22 @@ class RemoveBackgroundPreferences(bpy.types.AddonPreferences):
                 sub = ok_row.row(align=True)
                 sub.enabled = False
                 sub.label(text=py)
-                ok_row.operator(
+                reinstall_row = ok_row.row(align=True)
+                reinstall_row.ui_units_x = 9.0
+                reinstall_row.operator(
                     SEQUENCER_OT_install_worker_env.bl_idname,
                     text="Reinstall / Update (CPU)",
                     icon="FILE_REFRESH",
                 ).gpu_cuda = False
             else:
+                show_storage_estimates = False
                 box = layout.box()
                 wcol = box.column(align=True)
 
                 wrow = wcol.row(align=True)
                 wrow.label(
                     text="Warning: Dependencies / worker environment not ready",
-                    icon="STATUS_WARNING_FILLED",
+                    icon="STRIP_COLOR_02",
                 )
 
                 path_row = wcol.row(align=True)
@@ -974,17 +973,17 @@ class RemoveBackgroundPreferences(bpy.types.AddonPreferences):
                 if not py:
                     msg.label(
                         text="Status: No Python executable path specified.",
-                        icon="STRIP_COLOR_03",
+                        icon="STRIP_COLOR_02",
                     )
                 elif not os.path.isfile(py):
                     msg.label(
                         text="Status: Python environment not created yet (file not found).",
-                        icon="STRIP_COLOR_03",
+                        icon="STRIP_COLOR_02",
                     )
                 else:
                     msg.label(
                         text="Status: Required packages (rembg, onnxruntime, Pillow, numpy, av) missing.",
-                        icon="STRIP_COLOR_03",
+                        icon="STRIP_COLOR_02",
                     )
 
                 wcol.separator()
@@ -1027,25 +1026,27 @@ class RemoveBackgroundPreferences(bpy.types.AddonPreferences):
         if not os.path.isdir(env_folder) and os.path.isdir(_base_env_dir()):
             env_folder = _base_env_dir()
         _draw_folder_row(loc_col, "Dependencies (venv)", env_folder)
-        size_row = loc_col.row()
-        size_row.enabled = False
-        size_row.label(
-            text="  Estimated installed: %s (CPU) / %s (CUDA)"
-            % (_format_size_mb(CPU_DISK_MB), _format_size_mb(CUDA_DISK_MB)),
-        )
-        dl_row = loc_col.row()
-        dl_row.enabled = False
-        dl_row.label(
-            text="  Download: %s (CPU) / %s (CUDA)"
-            % (_format_size_mb(CPU_DOWNLOAD_MB), _format_size_mb(CUDA_DOWNLOAD_MB)),
-        )
+        if show_storage_estimates:
+            size_row = loc_col.row()
+            size_row.active = False
+            size_row.label(
+                text="    CPU: %s download / %s installed   •   CUDA: %s download / %s installed"
+                % (
+                    _format_size_mb(CPU_DOWNLOAD_MB),
+                    _format_size_mb(CPU_DISK_MB),
+                    _format_size_mb(CUDA_DOWNLOAD_MB),
+                    _format_size_mb(CUDA_DISK_MB),
+                ),
+            )
+        loc_col.separator(factor=0.4)
         _draw_folder_row(loc_col, "AI Models Cache", _resolve_models_dir())
-        model_row = loc_col.row()
-        model_row.enabled = False
-        model_row.label(
-            text="  Selected model (%s): %s, downloaded on first use"
-            % (self.model, _format_size_mb(_selected_model_size_mb(self.model))),
-        )
+        if show_storage_estimates:
+            model_row = loc_col.row()
+            model_row.active = False
+            model_row.label(
+                text="    Model (%s): %s, downloaded on first use"
+                % (self.model, _format_size_mb(_selected_model_size_mb(self.model))),
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1074,10 +1075,7 @@ class SEQUENCER_OT_prompt_no_env(bpy.types.Operator):
         if _INSTALL_STATE is not None:
             pct = max(0, min(100, int(getattr(_INSTALL_STATE, "progress", 0))))
             detail = getattr(_INSTALL_STATE, "detail", "") or "Installing ..."
-            col.label(
-                text="Installing Dependencies (%d%%)" % pct,
-                icon="SORTTIME",
-            )
+            col.label(text="Installing Dependencies", icon="SORTTIME")
             col.separator(factor=0.5)
             _draw_progress_bar(col, pct / 100.0, "%d%% — %s" % (pct, detail))
             col.separator(factor=0.5)
@@ -1090,11 +1088,11 @@ class SEQUENCER_OT_prompt_no_env(bpy.types.Operator):
 
         col.label(
             text="Warning: Worker dependencies not installed.",
-            icon="STATUS_WARNING_FILLED",
+            icon="STRIP_COLOR_02",
         )
         for line in _wrap_text_lines(self.message, width=80):
             row = col.row(align=True)
-            row.label(text=line, icon="STRIP_COLOR_03" if line.strip() else "NONE")
+            row.label(text=line, icon="STRIP_COLOR_02" if line.strip() else "NONE")
         prefs = _get_prefs(context)
         model_key = prefs.model if prefs is not None else DEFAULT_MODEL_KEY
         col.separator(factor=0.5)
@@ -1271,10 +1269,12 @@ def _poll_install():
                 wm = bpy.context.window_manager
 
                 def draw(self, cx):
-                    col = self.layout.column()
-                    col.label(text="Installation failed", icon="ERROR")
-                    for line in err_detail.splitlines()[:6]:
-                        col.label(text=line[:100])
+                    col = self.layout.column(align=True)
+                    lines = _wrap_text_lines(err_detail, width=80)
+                    if len(lines) > 10:
+                        lines = lines[:9] + ["..."]
+                    for line in lines:
+                        col.label(text=line)
 
                 wm.popup_menu(draw, title="Installation Failed", icon="ERROR")
             except Exception:
