@@ -2,7 +2,7 @@
 
 A Blender 5.x port of [tin2tin/remove_background](https://github.com/tin2tin/remove_background): remove the background from a Movie or Image strip in the Video Sequencer using AI segmentation, without pip-installing anything into Blender.
 
-![Blender](https://img.shields.io/badge/Blender-5.0%2B-orange) ![License](https://img.shields.io/badge/License-GPL--3.0--or-later-blue)
+![Blender](https://img.shields.io/badge/Blender-5.0%2B-orange) ![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue)
 
 ## Features
 

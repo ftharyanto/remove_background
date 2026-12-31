@@ -1,0 +1,152 @@
+name: Build and Release Add-on
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish a GitHub Release for the current manifest version"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate manifest and extract metadata
+        id: meta
+        shell: python
+        run: |
+          import os, pathlib, sys, tomllib
+
+          manifest_path = pathlib.Path("blender_manifest.toml")
+          data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+
+          required = [
+              "schema_version",
+              "id",
+              "version",
+              "name",
+              "tagline",
+              "maintainer",
+              "type",
+              "blender_version_min",
+              "license",
+          ]
+          missing = [k for k in required if k not in data]
+          if missing:
+              sys.exit(f"Missing required manifest fields: {', '.join(missing)}")
+
+          addon_id = data["id"]
+          version = data["version"]
+          zip_name = f"{addon_id}-{version}.zip"
+
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          if ref_type == "tag":
+              tag_version = ref_name.removeprefix("v")
+              if tag_version != version:
+                  sys.exit(
+                      f"Tag '{ref_name}' does not match blender_manifest.toml version '{version}'."
+                  )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"addon_id={addon_id}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"zip_name={zip_name}\n")
+              fh.write(f"tag=v{version}\n")
+
+      - name: Syntax check Python files
+        run: python -m py_compile __init__.py worker.py
+
+      - name: Build release zip
+        shell: python
+        run: |
+          import os, pathlib, zipfile
+
+          dist = pathlib.Path("dist")
+          dist.mkdir(exist_ok=True)
+          zip_path = dist / os.environ["ZIP_NAME"]
+          files = [
+              "blender_manifest.toml",
+              "__init__.py",
+              "worker.py",
+              "LICENSE",
+              "CREDITS.md",
+              "README.md",
+              "CHANGELOG.md",
+          ]
+
+          missing = [name for name in files if not pathlib.Path(name).is_file()]
+          if missing:
+              raise SystemExit(f"Missing required files for zip: {', '.join(missing)}")
+
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for name in files:
+                  zf.write(name, arcname=name)
+
+          print(f"Built {zip_path} ({zip_path.stat().st_size} bytes):")
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for info in zf.infolist():
+                  print(f"  {info.filename} ({info.file_size} bytes)")
+        env:
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: python
+        run: |
+          import os, pathlib, re
+
+          version = os.environ["VERSION"]
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes_path = pathlib.Path("dist/release_notes.md")
+          body = ""
+
+          if changelog.exists():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = rf"^## {re.escape(version)}\s*\n(.*?)(?=^## |\Z)"
+              match = re.search(pattern, text, flags=re.MULTILINE | re.DOTALL)
+              if match:
+                  body = match.group(1).strip()
+
+          if body:
+              notes_path.write_text(body + "\n", encoding="utf-8")
+              has_notes = "true"
+          else:
+              has_notes = "false"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"has_notes={has_notes}\n")
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.addon_id }}-${{ steps.meta.outputs.version }}
+          path: dist/${{ steps.meta.outputs.zip_name }}
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Remove Background v${{ steps.meta.outputs.version }}
+          files: dist/${{ steps.meta.outputs.zip_name }}
+          body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'dist/release_notes.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
